@@ -59,7 +59,7 @@ created on first run and rewritten (with comments) whenever you change a setting
 (tray -> *Open config file*, then *Reload config*). Keys: `expand_on`, `style` (`notch` = fused to the screen edge with concave ears,
 `island` = floating pill), `start_tab`, `hover_delay_ms`, `collapse_delay_ms`, `history_size`,
 `clip_images`, `image_budget_mb` (compressed-image memory budget, 8-512), `album_art`, `equalizer`,
-`auto_peek`, `power_alerts`, `privacy_filter`, `hotkey`, `hide_fullscreen`, `fps_cap`,
+`auto_peek`, `power_alerts`, `privacy_filter`, `hotkey`, `launcher_hotkey` (default `ctrl+alt+space`, `off` disables it), `hide_fullscreen`, `fps_cap`,
 `notifications` (toast-notification peeks - see **Limitations**), `volume_peek`, `brightness_peek`,
 `lock_peek`, `bt_peek`, `privacy_dot`, `shelf_peek` (all 1/0), `dnd` (`off` / `on` / `games`), `fullscreen_mode`
 (`hide` or `gamebar`, what `hide_fullscreen` switches to when triggered), `gamebar_items`
@@ -68,6 +68,19 @@ created on first run and rewritten (with comments) whenever you change a setting
 (see **Shelf**), `accent` (`auto` = from the
 cover art, or `#RRGGBB`). `start_tab` also accepts `timer`, `shelf` and `settings`.
 Existing config files keep working; missing keys use their defaults.
+
+## Launcher
+
+**Ctrl+Alt+Space** (`launcher_hotkey`, also in the tray menu) springs the pill open into a search panel; the
+search field sits where the pill was, results below. Press the hotkey again, **Esc**, or click beside the panel to close it.
+Up / Down / Tab / PgUp / PgDn / Home / End move the selection, **Enter** or a click runs it.
+
+Without a prefix the sections are **Apps** (Start Menu shortcuts), **Files** (Windows Search index, at most 8, newest first),
+**Google** (opens the browser) and **Clipboard** (pastes into the window you came from); empty sections are left out.
+Type `>` for commands: `timer 5m` (also `90s`, `1h30m`, `1:30`; a bare number is minutes, max 3 h),
+`settings` and `clear clipboard` (Dutch `instellingen` / `klembord wissen` work too).
+
+While the launcher is closed nothing runs for it: the worker thread exists only while the panel is open.
 
 ## Sounds
 
@@ -156,6 +169,7 @@ src/ui.rs       all drawing (pill, compact/peek content, six pages)
 src/layout.rs   geometry + hit-testing (pure, unit-tested)
 src/settings.rs Settings tab as data: categories, rows, controls, what a click does to the config (pure, unit-tested)
 src/sound.rs    generated tones + your own .wav overrides, played with winmm (synthesis and WAV handling pure, unit-tested)
+src/launcher.rs  launcher: query parsing, scoring, grouping, list state, hotkey parsing (pure, unit-tested)
 src/shelf.rs    the Shelf: items, limits, expiry, tile geometry, persistence, copies (pure, unit-tested)
 src/timer.rs    countdown state machine (pure, unit-tested)
 src/power.rs    charger / low-battery event detection (pure, unit-tested)
@@ -175,7 +189,10 @@ src/config.rs   config.ini parser + writer (pure, unit-tested)
 
 ## Limitations
 
-Primary monitor only. Clicking a *file* row copies the paths as text (it does not put the files themselves
+Primary monitor only. The launcher lists Start Menu shortcuts only (no Store / UWP apps); file search needs
+Windows Search to be running and the folder indexed (it queries the index over OLE DB, with no new crates; if it is
+unavailable the Files section stays empty). Pasting from the launcher sends a synthetic Ctrl+V, which an
+elevated window ignores. Clicking a *file* row copies the paths as text (it does not put the files themselves
 back). Images are captured when no text is on the clipboard (spreadsheet cells give text, not a picture).
 Media controls act on the session Windows
 considers current (the same one the volume flyout shows). Not code-signed, so SmartScreen may warn on first run.

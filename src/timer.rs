@@ -62,6 +62,15 @@ impl Timer {
         self.run_start = Some(now);
     }
 
+    /// Choose a length in seconds (1 s .. 3 h) and start counting right away (the launcher's
+    /// `timer 90s`).
+    pub fn start_secs(&mut self, secs: u64, now: u64) {
+        self.total_ms = secs.saturating_mul(1000).clamp(1000, MAX_MS);
+        self.left_ms = self.total_ms;
+        self.finished = false;
+        self.run_start = Some(now);
+    }
+
     /// Start / pause. After a finish this restarts from the full length.
     pub fn toggle(&mut self, now: u64) {
         if self.finished || (self.run_start.is_none() && self.left_ms == 0) {
@@ -207,6 +216,22 @@ mod tests {
         assert!(t.finished() && !t.running());
         assert_eq!(t.remaining(99_999), 0);
         assert!(!t.tick(70_000)); // only once
+    }
+
+    #[test]
+    fn start_secs_runs_from_seconds_and_clamps() {
+        let mut t = Timer::default();
+        t.start_secs(90, 1_000);
+        assert!(t.running() && !t.finished());
+        assert_eq!(t.total_ms(), 90_000);
+        assert_eq!(t.display_secs(1_000), 90);
+        assert!(!t.tick(90_999));
+        assert!(t.tick(91_000)); // fires once, at exactly 90 s
+        assert!(t.finished());
+        t.start_secs(0, 0); // never shorter than one second
+        assert_eq!(t.total_ms(), 1_000);
+        t.start_secs(u64::MAX, 0); // never longer than the 3 h limit
+        assert_eq!(t.total_ms(), MAX_MS);
     }
 
     #[test]

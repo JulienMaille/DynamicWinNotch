@@ -2,12 +2,15 @@
 //! thread-local event queue the window procedure feeds, the tray icon / menu and autostart.
 
 use crate::ffi::*;
+use crate::launcher::{self, Hotkey};
 use crate::layout::{WIN_H, WIN_W};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Mutex};
 
 pub const WM_APP_MEDIA: u32 = WM_APP + 1;
 pub const WM_APP_CLIP: u32 = WM_APP + 2;
@@ -17,8 +20,11 @@ pub const WM_APP_NOTIFY: u32 = WM_APP + 4;
 pub const WM_APP_VOLUME: u32 = WM_APP + 5;
 pub const WM_APP_PRIVACY: u32 = WM_APP + 6;
 pub const WM_APP_BT: u32 = WM_APP + 7;
+/// The launcher's index worker has new data (apps scanned / file hits ready).
+pub const WM_APP_LAUNCH: u32 = WM_APP + 8;
 pub const TIMER_ID: usize = 1;
 const HOTKEY_ID: i32 = 1;
+const LAUNCHER_HOTKEY_ID: i32 = 2;
 
 // ------------------------------------------------------------------ events
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +54,10 @@ pub enum Ev {
     /// Mouse message sent by the tray icon (WM_LBUTTONUP / WM_RBUTTONUP).
     Tray(u32),
     Hotkey,
+    /// The launcher hotkey (`launcher_hotkey` in config.ini) was pressed.
+    LauncherHotkey,
+    /// The launcher's index worker posted new data (see `spawn_index_worker`).
+    LauncherData,
     DisplayChange,
     TaskbarCreated,
     /// Charger plugged / unplugged or the battery level changed.
@@ -723,7 +733,11 @@ unsafe extern "system" fn wndproc(hwnd: HANDLE, msg: u32, wp: usize, lp: isize) 
             0
         }
         WM_HOTKEY => {
-            push(Ev::Hotkey);
+            push(if wp as i32 == LAUNCHER_HOTKEY_ID { Ev::LauncherHotkey } else { Ev::Hotkey });
+            0
+        }
+        WM_APP_LAUNCH => {
+            push(Ev::LauncherData);
             0
         }
         WM_POWERBROADCAST => {
@@ -748,7 +762,7 @@ unsafe extern "system" fn wndproc(hwnd: HANDLE, msg: u32, wp: usize, lp: isize) 
             0
         }
         WM_KEYDOWN => {
-            if matches!(wp, VK_BACK | VK_ESCAPE | VK_RETURN) {
+            if matches!(wp, VK_BACK | VK_ESCAPE | VK_RETURN | VK_TAB | VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT | VK_HOME | VK_END) {
                 push(Ev::Key(wp));
             }
             0
@@ -862,6 +876,38 @@ pub fn open_in_editor(path: &std::path::Path) {
     }
 }
 
+/// Open a web address in the default browser (only http / https, nothing else is ever launched).
+pub fn open_url(url: &str) {
+    if url.starts_with("https://") || url.starts_with("http://") {
+        open_in_editor(std::path::Path::new(url));
+    }
+}
+
+/// The clipboard's change counter: it moves whenever anything sets the clipboard.
+pub fn clipboard_seq() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+/// Type Ctrl+V into whatever window has the keyboard focus.
+pub fn send_ctrl_v() {
+    let key = |vk: u16, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { 0 }, time: 0, dwExtraInfo: 0 },
+        _pad: [0; 8],
+    };
+    let seq = [key(VK_CONTROL, false), key(VK_V, false), key(VK_V, true), key(VK_CONTROL, true)];
+    unsafe { SendInput(seq.len() as u32, seq.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
+}
+
+/// Give the keyboard back to the window that had it before the launcher opened.
+pub fn restore_focus(prev: HANDLE) {
+    unsafe {
+        if prev != 0 && IsWindow(prev) != 0 {
+            SetForegroundWindow(prev);
+        }
+    }
+}
+
 // ------------------------------------------------------------------ autostart
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_VALUE: &str = "NotchIsland";
@@ -964,6 +1010,8 @@ pub struct Win {
     pub size_px: (i32, i32),
     through: bool,
     visible: bool,
+    /// Window height in logical pixels: `WIN_H`, taller while the launcher is open.
+    logical_h: f32,
 }
 
 impl Win {
@@ -1017,7 +1065,7 @@ impl Win {
             // Panel brightness changes arrive as WM_POWERBROADCAST (no-op on desktop monitors).
             RegisterPowerSettingNotification(hwnd, &GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS, DEVICE_NOTIFY_WINDOW_HANDLE);
 
-            let mut w = Win { hwnd, surf: None, scale: 1.0, origin: (0, 0), size_px: (0, 0), through: true, visible: true };
+            let mut w = Win { hwnd, surf: None, scale: 1.0, origin: (0, 0), size_px: (0, 0), through: true, visible: true, logical_h: WIN_H };
             w.reposition();
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             Some(w)
@@ -1031,7 +1079,7 @@ impl Win {
             let dpi = GetDpiForWindow(self.hwnd);
             let dpi = if dpi == 0 { GetDpiForSystem().max(96) } else { dpi };
             let scale = dpi as f32 / 96.0;
-            let (w, h) = ((WIN_W * scale).round() as i32, (WIN_H * scale).round() as i32);
+            let (w, h) = ((WIN_W * scale).round() as i32, (self.logical_h * scale).round() as i32);
 
             let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -1051,6 +1099,16 @@ impl Win {
             SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
             changed
         }
+    }
+
+    /// Make the overlay window `h` logical pixels tall (the launcher needs more room than the
+    /// island). Returns true when the pixel size changed: the caller must resize its canvas.
+    pub fn set_logical_height(&mut self, h: f32) -> bool {
+        if (h - self.logical_h).abs() < 0.5 {
+            return false;
+        }
+        self.logical_h = h;
+        self.reposition()
     }
 
     /// Cursor position in logical pixels relative to the window's top-left corner.
@@ -1131,6 +1189,49 @@ impl Win {
         }
     }
 
+    /// (Re-)register the launcher's global hotkey; `None` unregisters it. False when another
+    /// program already owns the combination.
+    pub fn register_launcher_hotkey(&self, hk: Option<Hotkey>) -> bool {
+        unsafe {
+            UnregisterHotKey(self.hwnd, LAUNCHER_HOTKEY_ID);
+            match hk {
+                Some(h) => RegisterHotKey(self.hwnd, LAUNCHER_HOTKEY_ID, h.mods | MOD_NOREPEAT, h.vk) != 0,
+                None => true,
+            }
+        }
+    }
+
+    /// Is this window the foreground window (does it own the keyboard)?
+    pub fn is_foreground(&self) -> bool {
+        unsafe { GetForegroundWindow() == self.hwnd }
+    }
+
+    /// Take the keyboard for the launcher's search field and return the window that had it (0 when
+    /// that was this window already), so it can be handed back on close.
+    ///
+    /// The window is `WS_EX_NOACTIVATE`, so this is the same deliberate exception as the clipboard
+    /// search box, with one addition: Windows only lets the process that last received input call
+    /// `SetForegroundWindow`, which is not us right after a global hotkey, so the call borrows the
+    /// foreground thread's input queue for a moment (the usual `AttachThreadInput` trick).
+    pub fn take_focus(&self) -> HANDLE {
+        unsafe {
+            let prev = GetForegroundWindow();
+            let me = GetCurrentThreadId();
+            let fg = if prev != 0 { GetWindowThreadProcessId(prev, null_mut()) } else { 0 };
+            let attached = fg != 0 && fg != me && AttachThreadInput(me, fg, 1) != 0;
+            SetForegroundWindow(self.hwnd);
+            if attached {
+                AttachThreadInput(me, fg, 0);
+            }
+            SetFocus(self.hwnd);
+            if prev == self.hwnd {
+                0
+            } else {
+                prev
+            }
+        }
+    }
+
     pub fn listen_clipboard(&self) {
         unsafe { AddClipboardFormatListener(self.hwnd) };
     }
@@ -1162,11 +1263,270 @@ impl Win {
             RevokeDragDrop(self.hwnd);
             OleUninitialize();
             UnregisterHotKey(self.hwnd, HOTKEY_ID);
+            UnregisterHotKey(self.hwnd, LAUNCHER_HOTKEY_ID);
             RemoveClipboardFormatListener(self.hwnd);
             DestroyWindow(self.hwnd);
         }
         self.surf = None;
     }
+}
+
+// ------------------------------------------------------------ launcher index
+// The launcher's slow work runs on one short-lived worker thread (it exists only while the
+// launcher is open): scanning the Start Menu for apps, and asking the Windows Search index for
+// files. The index is queried through OLE DB (`Search.CollatorDSO`), with the handful of
+// interfaces it needs declared by hand like the rest of the Win32 surface in this crate.
+
+/// What the UI thread asks of the worker.
+pub enum IndexReq {
+    /// Rescan the Start Menu folders.
+    Scan,
+    /// Files whose name contains every word of the text; the number identifies the request.
+    Files(u64, String),
+}
+
+fn absorb(req: IndexReq, scan: &mut bool, files: &mut Option<(u64, String)>) {
+    match req {
+        IndexReq::Scan => *scan = true,
+        // Only the newest text matters: it was typed over the older ones.
+        IndexReq::Files(gen, q) => *files = Some((gen, q)),
+    }
+}
+
+/// Start the worker. Dropping the returned sender ends the thread.
+pub fn spawn_index_worker(hwnd: HANDLE, shared: Arc<Mutex<launcher::Shared>>) -> Sender<IndexReq> {
+    let (tx, rx) = channel::<IndexReq>();
+    let _ = std::thread::Builder::new().name("launcher-index".into()).stack_size(1024 * 1024).spawn(move || {
+        unsafe { CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED) };
+        while let Ok(first) = rx.recv() {
+            let (mut scan, mut files) = (false, None);
+            absorb(first, &mut scan, &mut files);
+            while let Ok(more) = rx.try_recv() {
+                absorb(more, &mut scan, &mut files);
+            }
+            if scan {
+                let appdata = std::env::var("APPDATA").ok();
+                let programdata = std::env::var("ProgramData").ok();
+                let roots = launcher::start_menu_roots(appdata.as_deref(), programdata.as_deref());
+                let apps = launcher::scan_start_menu(&roots);
+                shared.lock().unwrap_or_else(|e| e.into_inner()).apps = Some(apps);
+                unsafe { PostMessageW(hwnd, WM_APP_LAUNCH, 0, 0) };
+            }
+            if let Some((gen, q)) = files {
+                let hits = match launcher::files_sql(&q, launcher::FILE_FETCH) {
+                    Some(sql) => unsafe { search_index(&sql, launcher::FILE_FETCH) },
+                    None => Vec::new(),
+                };
+                shared.lock().unwrap_or_else(|e| e.into_inner()).files = Some((gen, hits));
+                unsafe { PostMessageW(hwnd, WM_APP_LAUNCH, 0, 0) };
+            }
+        }
+        unsafe { CoUninitialize() };
+    });
+    tx
+}
+
+// OLE DB identifiers (oledb.h / searchapi.h).
+const CLSID_COLLATOR_DATA_SOURCE: GUID =
+    GUID { data1: 0x9E17_5B8B, data2: 0xF52A, data3: 0x11D8, data4: [0xB9, 0xA5, 0x50, 0x50, 0x54, 0x50, 0x30, 0x30] };
+const fn oledb_iid(data1: u32) -> GUID {
+    GUID { data1, data2: 0x2A1C, data3: 0x11CE, data4: [0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D] }
+}
+const IID_IDB_INITIALIZE: GUID = oledb_iid(0x0C73_3A8B);
+const IID_IDB_CREATE_SESSION: GUID = oledb_iid(0x0C73_3A5D);
+const IID_IDB_CREATE_COMMAND: GUID = oledb_iid(0x0C73_3A1D);
+const IID_ICOMMAND_TEXT: GUID = oledb_iid(0x0C73_3A27);
+const IID_IROWSET: GUID = oledb_iid(0x0C73_3A7C);
+const IID_IACCESSOR: GUID = oledb_iid(0x0C73_3A8C);
+/// The provider's default SQL dialect (for Windows Search: its own SQL syntax).
+const DBGUID_DEFAULT: GUID = oledb_iid(0xC8B5_21FB);
+
+const DBTYPE_WSTR: u16 = 0x82;
+const DBPART_VALUE: u32 = 1;
+const DBACCESSOR_ROWDATA: u32 = 2;
+/// Longest path read back, in UTF-16 units (longer ones are truncated by the provider).
+const PATH_UNITS: usize = 520;
+
+/// One column bound to a buffer (oledb.h `DBBINDING`).
+#[repr(C)]
+struct DbBinding {
+    ordinal: usize,
+    value_offset: isize,
+    length_offset: isize,
+    status_offset: isize,
+    type_info: *mut c_void,
+    object: *mut c_void,
+    bind_ext: *mut c_void,
+    part: u32,
+    mem_owner: u32,
+    param_io: u32,
+    max_len: usize,
+    flags: u32,
+    data_type: u16,
+    precision: u8,
+    scale: u8,
+}
+
+/// An owned COM interface pointer, released on drop.
+struct Com(*mut c_void);
+
+impl Com {
+    fn ok(&self) -> bool {
+        !self.0.is_null()
+    }
+
+    /// The function in vtable slot `slot` (0 QueryInterface, 1 AddRef, 2 Release, then the
+    /// interface's own methods in declaration order).
+    unsafe fn method<F: Copy>(&self, slot: usize) -> F {
+        let vtbl = *(self.0 as *const *const usize);
+        std::mem::transmute_copy::<usize, F>(&*vtbl.add(slot))
+    }
+
+    unsafe fn query(&self, iid: &GUID) -> Com {
+        let mut out: *mut c_void = null_mut();
+        let qi: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32 = self.method(0);
+        if qi(self.0, iid, &mut out) < 0 {
+            return Com(null_mut());
+        }
+        Com(out)
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let release: unsafe extern "system" fn(*mut c_void) -> u32 = self.method(2);
+                release(self.0);
+            }
+        }
+    }
+}
+
+type FnCreate = unsafe extern "system" fn(*mut c_void, *mut c_void, *const GUID, *mut *mut c_void) -> i32;
+
+/// Run one Windows Search SQL query and return the first text column of up to `max` rows.
+/// Every failure (service off, no index, bad SQL) simply yields no rows.
+unsafe fn search_index(sql: &str, max: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut raw: *mut c_void = null_mut();
+    if CoCreateInstance(&CLSID_COLLATOR_DATA_SOURCE, null_mut(), CLSCTX_INPROC_SERVER, &IID_IDB_INITIALIZE, &mut raw) < 0 {
+        return out;
+    }
+    let source = Com(raw);
+    if !source.ok() {
+        return out;
+    }
+    // IDBInitialize: 3 = Initialize
+    let init: unsafe extern "system" fn(*mut c_void) -> i32 = source.method(3);
+    if init(source.0) < 0 {
+        return out;
+    }
+    let create_session = source.query(&IID_IDB_CREATE_SESSION);
+    if !create_session.ok() {
+        return out;
+    }
+    // IDBCreateSession: 3 = CreateSession (returns the session as the interface we ask for)
+    let mut raw: *mut c_void = null_mut();
+    let f: FnCreate = create_session.method(3);
+    if f(create_session.0, null_mut(), &IID_IDB_CREATE_COMMAND, &mut raw) < 0 {
+        return out;
+    }
+    let session = Com(raw);
+    if !session.ok() {
+        return out;
+    }
+    // IDBCreateCommand: 3 = CreateCommand
+    let mut raw: *mut c_void = null_mut();
+    let f: FnCreate = session.method(3);
+    if f(session.0, null_mut(), &IID_ICOMMAND_TEXT, &mut raw) < 0 {
+        return out;
+    }
+    let command = Com(raw);
+    if !command.ok() {
+        return out;
+    }
+    // ICommandText: 4 = Execute, 7 = SetCommandText (3 = Cancel, 5 = GetDBSession, 6 = GetCommandText)
+    let set_text: unsafe extern "system" fn(*mut c_void, *const GUID, *const u16) -> i32 = command.method(7);
+    let text = wide(sql);
+    if set_text(command.0, &DBGUID_DEFAULT, text.as_ptr()) < 0 {
+        return out;
+    }
+    let execute: unsafe extern "system" fn(*mut c_void, *mut c_void, *const GUID, *mut c_void, *mut isize, *mut *mut c_void) -> i32 =
+        command.method(4);
+    let mut raw: *mut c_void = null_mut();
+    if execute(command.0, null_mut(), &IID_IROWSET, null_mut(), null_mut(), &mut raw) < 0 {
+        return out;
+    }
+    let rowset = Com(raw);
+    if !rowset.ok() {
+        return out;
+    }
+
+    // One accessor: column 1 as a NUL-terminated UTF-16 string at offset 0 of the row buffer.
+    let accessor = rowset.query(&IID_IACCESSOR);
+    if !accessor.ok() {
+        return out;
+    }
+    let binding = DbBinding {
+        ordinal: 1,
+        value_offset: 0,
+        length_offset: 0,
+        status_offset: 0,
+        type_info: null_mut(),
+        object: null_mut(),
+        bind_ext: null_mut(),
+        part: DBPART_VALUE,
+        mem_owner: 0, // DBMEMOWNER_CLIENTOWNED
+        param_io: 0,  // DBPARAMIO_NOTPARAM
+        max_len: PATH_UNITS * 2,
+        flags: 0,
+        data_type: DBTYPE_WSTR,
+        precision: 0,
+        scale: 0,
+    };
+    // IAccessor: 4 = CreateAccessor, 6 = ReleaseAccessor (3 = AddRefAccessor, 5 = GetBindings)
+    let create_accessor: unsafe extern "system" fn(*mut c_void, u32, usize, *const DbBinding, usize, *mut usize, *mut u32) -> i32 =
+        accessor.method(4);
+    let release_accessor: unsafe extern "system" fn(*mut c_void, usize, *mut u32) -> i32 = accessor.method(6);
+    let mut hacc = 0usize;
+    if create_accessor(accessor.0, DBACCESSOR_ROWDATA, 1, &binding, 0, &mut hacc, null_mut()) < 0 || hacc == 0 {
+        return out;
+    }
+
+    // IRowset: 4 = GetData, 5 = GetNextRows, 6 = ReleaseRows
+    let get_data: unsafe extern "system" fn(*mut c_void, usize, usize, *mut c_void) -> i32 = rowset.method(4);
+    let get_next: unsafe extern "system" fn(*mut c_void, usize, isize, isize, *mut usize, *mut *mut usize) -> i32 = rowset.method(5);
+    let release_rows: unsafe extern "system" fn(*mut c_void, usize, *const usize, *const u32, *mut u32, *mut u32) -> i32 =
+        rowset.method(6);
+    let mut handles = [0usize; 32];
+    let mut buf = [0u16; PATH_UNITS];
+    // The provider may hand out fewer rows than asked for per call: ask again until it has none.
+    for _ in 0..8 {
+        if out.len() >= max {
+            break;
+        }
+        let want = (max - out.len()).min(handles.len());
+        let mut got = 0usize;
+        let mut rows = handles.as_mut_ptr();
+        // `rows` is not null, so the provider fills our array instead of allocating one.
+        let hr = get_next(rowset.0, 0, 0, want as isize, &mut got, &mut rows);
+        if hr < 0 || got == 0 {
+            break;
+        }
+        for &h in &handles[..got.min(handles.len())] {
+            buf.fill(0);
+            if get_data(rowset.0, h, hacc, buf.as_mut_ptr() as *mut c_void) >= 0 {
+                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                if len > 0 {
+                    out.push(String::from_utf16_lossy(&buf[..len]));
+                }
+            }
+        }
+        release_rows(rowset.0, got, handles.as_ptr(), null(), null_mut(), null_mut());
+    }
+    release_accessor(accessor.0, hacc, null_mut());
+    out
 }
 
 // ----------------------------------------------------------------------- tray
@@ -1278,6 +1638,23 @@ pub fn popup_menu(hwnd: HANDLE, items: &[(usize, &str, bool)]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ole_db_binding_matches_the_abi() {
+        // oledb.h DBBINDING: 7 pointers / offsets, three DWORDs, a pointer-sized length, a DWORD
+        // and a WORD + two BYTEs: 88 bytes on x64, 52 on x86.
+        let want = if cfg!(target_pointer_width = "64") { 88 } else { 52 };
+        assert_eq!(std::mem::size_of::<DbBinding>(), want);
+    }
+
+    #[test]
+    fn ole_db_ids_are_the_published_values() {
+        assert_eq!(IID_IROWSET.data1, 0x0C73_3A7C);
+        assert_eq!(IID_IACCESSOR.data1, 0x0C73_3A8C);
+        assert_eq!(IID_IDB_INITIALIZE.data4, [0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D]);
+        assert_eq!(IID_IROWSET.data2, 0x2A1C);
+        assert_eq!(CLSID_COLLATOR_DATA_SOURCE.data1, 0x9E17_5B8B);
+    }
 
     #[test]
     fn lock_keys_peek_once_per_press() {

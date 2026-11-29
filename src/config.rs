@@ -1,6 +1,7 @@
 //! Tiny `key = value` config file: `%APPDATA%\NotchIsland\config.ini`.
 //! Missing file or unknown keys are fine; every value is clamped to a sane range.
 
+use crate::launcher::Hotkey;
 use crate::layout::{Style, Tab};
 use std::path::PathBuf;
 
@@ -207,6 +208,8 @@ pub struct Config {
     pub shelf_peek: bool,
     pub shelf_mode: ShelfMode,
     pub shelf_expire: ShelfExpire,
+    /// Global hotkey that toggles the launcher; `None` = launcher off.
+    pub launcher_hotkey: Option<Hotkey>,
 }
 
 impl Default for Config {
@@ -250,6 +253,7 @@ impl Default for Config {
             shelf_peek: true,
             shelf_mode: ShelfMode::Links,
             shelf_expire: ShelfExpire::Day,
+            launcher_hotkey: Some(Hotkey::DEFAULT),
         }
     }
 }
@@ -370,6 +374,13 @@ pub fn parse(text: &str) -> Config {
                     "1h" | "hour" => ShelfExpire::Hour,
                     "quit" | "on_quit" | "exit" => ShelfExpire::OnQuit,
                     _ => ShelfExpire::Day,
+                }
+            }
+            "launcher_hotkey" => {
+                if matches!(v.to_ascii_lowercase().as_str(), "off" | "none" | "0" | "no" | "disabled") {
+                    c.launcher_hotkey = None;
+                } else if let Some(h) = Hotkey::parse(v) {
+                    c.launcher_hotkey = Some(h);
                 }
             }
             "gamebar_items" => c.game_items = gb::parse(v),
@@ -496,6 +507,14 @@ privacy_filter = {privacy}
 # Ctrl+Alt+N toggles the island pinned open (1/0).
 hotkey = {hotkey}
 
+# ---- Launcher ----------------------------------------------------------------------------
+# A search panel that springs out of the notch: apps (Start Menu), files (Windows Search index),
+# Google and your clipboard history; start with > for commands (timer 5m, instellingen, klembord
+# wissen). This global hotkey opens and closes it. Modifiers ctrl, alt, shift, win plus one key
+# (a-z, 0-9, f1-f24, space, enter, tab, `, ...), e.g. ctrl+alt+space or win+shift+k. \"off\" turns the
+# launcher off. If another program already owns the combination, the island says so - pick another.
+launcher_hotkey = {launcher}
+
 # Hide the island while a full-screen app, game or presentation is running (1/0).
 hide_fullscreen = {hide}
 
@@ -592,6 +611,7 @@ accent = {accent}
         },
         privacy = b(c.privacy_filter),
         hotkey = b(c.hotkey),
+        launcher = c.launcher_hotkey.map_or_else(|| "off".to_string(), |h| h.render()),
         hide = b(c.hide_fullscreen),
         fsmode = if c.fullscreen_mode == FullscreenMode::GameBar { "gamebar" } else { "hide" },
         notif = b(c.notifications),
@@ -697,8 +717,32 @@ mod tests {
             shelf_peek: false,
             shelf_mode: ShelfMode::Copies,
             shelf_expire: ShelfExpire::OnQuit,
+            launcher_hotkey: Some(Hotkey { mods: crate::launcher::modk::WIN | crate::launcher::modk::SHIFT, vk: 0x4B }),
         };
         assert_eq!(parse(&render(&c)), c);
+        let off = Config { launcher_hotkey: None, ..Config::default() };
+        assert_eq!(parse(&render(&off)), off);
+    }
+
+    #[test]
+    fn launcher_hotkey_key() {
+        use crate::launcher::modk;
+        assert_eq!(Config::default().launcher_hotkey, Some(Hotkey::DEFAULT));
+        assert_eq!(parse("").launcher_hotkey, Some(Hotkey::DEFAULT));
+        let h = parse("launcher_hotkey = Alt + F2").launcher_hotkey.unwrap();
+        assert_eq!((h.mods, h.vk), (modk::ALT, 0x71));
+        assert_eq!(parse("launcher_hotkey = ctrl+shift+P").launcher_hotkey.unwrap().vk, 0x50);
+        // off in any spelling disables it
+        assert_eq!(parse("launcher_hotkey = off").launcher_hotkey, None);
+        assert_eq!(parse("launcher_hotkey = None").launcher_hotkey, None);
+        assert_eq!(parse("launcher_hotkey = 0").launcher_hotkey, None);
+        // nonsense (or a key without a modifier) keeps the default instead of breaking the launcher
+        assert_eq!(parse("launcher_hotkey = banana").launcher_hotkey, Some(Hotkey::DEFAULT));
+        assert_eq!(parse("launcher_hotkey = space").launcher_hotkey, Some(Hotkey::DEFAULT));
+        assert_eq!(parse("launcher_hotkey =").launcher_hotkey, Some(Hotkey::DEFAULT));
+        // the written file names the key in a form it reads back
+        assert!(render(&Config::default()).contains("launcher_hotkey = Ctrl+Alt+Space"));
+        assert!(render(&Config { launcher_hotkey: None, ..Config::default() }).contains("launcher_hotkey = off"));
     }
 
     #[test]

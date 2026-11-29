@@ -869,6 +869,57 @@ extern "system" {
     pub fn GetAsyncKeyState(vk: i32) -> i16;
 }
 
+// ---------------------------------------------------------------- launcher
+// Keys the launcher reads from WM_KEYDOWN, synthetic Ctrl+V (SendInput) and the COM entry points
+// used by the Windows Search query in win.rs.
+pub const VK_TAB: usize = 0x09;
+pub const VK_PRIOR: usize = 0x21; // Page Up
+pub const VK_NEXT: usize = 0x22; // Page Down
+pub const VK_END: usize = 0x23;
+pub const VK_HOME: usize = 0x24;
+pub const VK_UP: usize = 0x26;
+pub const VK_DOWN: usize = 0x28;
+pub const VK_CONTROL: u16 = 0x11;
+pub const VK_V: u16 = 0x56;
+pub const INPUT_KEYBOARD: u32 = 1;
+pub const KEYEVENTF_KEYUP: u32 = 0x0002;
+pub const CLSCTX_INPROC_SERVER: u32 = 1;
+pub const COINIT_APARTMENTTHREADED: u32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KEYBDINPUT {
+    pub wVk: u16,
+    pub wScan: u16,
+    pub dwFlags: u32,
+    pub time: u32,
+    pub dwExtraInfo: usize,
+}
+
+/// `INPUT` with its union reduced to the keyboard member. The union is as big as its largest
+/// member (`MOUSEINPUT`), which is 8 bytes more than `KEYBDINPUT` on both 32- and 64-bit Windows,
+/// hence the padding: `SendInput` rejects a call whose `cbSize` is not exactly `sizeof(INPUT)`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct INPUT {
+    pub r#type: u32,
+    pub ki: KEYBDINPUT,
+    pub _pad: [u8; 8],
+}
+
+#[link(name = "user32")]
+extern "system" {
+    pub fn SendInput(count: u32, inputs: *const INPUT, size: i32) -> u32;
+    pub fn IsWindow(hwnd: HANDLE) -> i32;
+    pub fn EmptyClipboard() -> i32;
+}
+
+#[link(name = "ole32")]
+extern "system" {
+    pub fn CoUninitialize();
+    pub fn CoCreateInstance(clsid: *const GUID, outer: *mut c_void, ctx: u32, iid: *const GUID, out: *mut *mut c_void) -> i32;
+}
+
 #[cfg(test)]
 mod shelf_abi_tests {
     use super::*;
@@ -879,5 +930,13 @@ mod shelf_abi_tests {
         assert_eq!(std::mem::size_of::<FORMATETC>(), 32);
         assert_eq!(std::mem::size_of::<STGMEDIUM>(), 24);
         assert_eq!(std::mem::size_of::<GUID>(), 16);
+    }
+
+    #[test]
+    fn send_input_struct_matches_the_win_abi() {
+        // sizeof(INPUT) is 40 on x64 and 28 on x86; SendInput fails with ERROR_INVALID_PARAMETER otherwise.
+        let want = if cfg!(target_pointer_width = "64") { 40 } else { 28 };
+        assert_eq!(std::mem::size_of::<INPUT>(), want);
+        assert_eq!(std::mem::size_of::<KEYBDINPUT>(), want - 16);
     }
 }

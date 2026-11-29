@@ -7,9 +7,10 @@ use crate::config::{gb, Config};
 use crate::fps::{FrameStats, State as FpsState};
 use crate::gfx::{self, pixmap_from_rgba, rgba, Canvas, Weight};
 use crate::history::{History, Kind};
+use crate::launcher::{self, Launcher, Line, Query, Section};
 use crate::layout::{
-    game_bar_rect_w, settings_ctl_right, Geo, Hit, Rect, Style, Tab, CLIP_LIST_OFFSET, CLIP_VISIBLE_ROWS, ROW_H, TAB_COUNT,
-    TIMER_PRESETS, VISIBLE_ROWS,
+    game_bar_rect_w, margin_top, settings_ctl_right, Geo, Hit, Rect, Style, Tab, CLIP_LIST_OFFSET, CLIP_VISIBLE_ROWS, ROW_H,
+    TAB_COUNT, TIMER_PRESETS, VISIBLE_ROWS, WIN_W,
 };
 use crate::media::MediaView;
 use crate::settings::{self, Ctl};
@@ -149,6 +150,15 @@ pub struct Scene<'a> {
     pub shelf_scroll: f32,
     pub unix_now: u64,
     pub drag_over: bool,
+    /// The launcher panel while it is open or closing; `None` = the island as usual.
+    pub launcher: Option<LauncherScene<'a>>,
+}
+
+/// What the launcher page needs to be painted.
+pub struct LauncherScene<'a> {
+    pub state: &'a Launcher,
+    /// 0..1: how far the panel's content has taken over from the island's (springs with the pill).
+    pub mix: f32,
 }
 
 fn white(a: f32) -> Color {
@@ -196,8 +206,10 @@ pub fn draw(cv: &mut Canvas, sc: &Scene) -> bool {
         cv.set_clip(path);
     }
 
-    let compact_a = 1.0 - smoothstep(0.12, 0.40, sc.t_open);
-    let exp_a = smoothstep(0.50, 0.92, sc.t_open);
+    // The launcher's content cross-fades with whatever the island was showing.
+    let lau_a = sc.launcher.as_ref().map_or(0.0, |l| smoothstep(0.35, 0.90, l.mix));
+    let compact_a = (1.0 - smoothstep(0.12, 0.40, sc.t_open)) * (1.0 - lau_a);
+    let exp_a = smoothstep(0.50, 0.92, sc.t_open) * (1.0 - lau_a);
     let mut marquee = false;
     if compact_a > 0.01 {
         draw_compact(cv, sc, compact_a);
@@ -205,8 +217,126 @@ pub fn draw(cv: &mut Canvas, sc: &Scene) -> bool {
     if exp_a > 0.01 {
         marquee = draw_expanded(cv, sc, exp_a);
     }
+    if let (Some(l), true) = (&sc.launcher, lau_a > 0.01) {
+        draw_launcher(cv, sc, l, lau_a);
+    }
     marquee
 }
+
+// ----------------------------------------------------------------- launcher
+/// The launcher panel: the search field where the pill sits, the grouped results below it.
+/// Positions come from `launcher.rs` (the same functions the mouse hit-testing uses).
+fn draw_launcher(cv: &mut Canvas, sc: &Scene, l: &LauncherScene, a: f32) {
+    let st = l.state;
+    let mt = margin_top(sc.cfg.style);
+
+    // Search field.
+    let f = launcher::search_rect(mt);
+    cv.fill_rrect(f, 10.0, white(0.10 * a));
+    if let Some(p) = gfx::rrect(f.inflate(0.5), 10.5) {
+        cv.stroke(&p, 1.0, rgba(sc.accent, 0.55 * a), false);
+    }
+    draw_magnifier(cv, f.x + 14.0, f.cy(), a);
+    let tx = f.x + 26.0;
+    let mut caret_x = tx;
+    if st.query().is_empty() {
+        cv.text("Search apps, files, the web  \u{b7}  > for commands", tx, f.cy() + 4.0, 12.0, Weight::Regular, WHITE, 0.38 * a);
+    } else {
+        let shown = cv.fit(st.query(), 13.0, Weight::Regular, f.w - 72.0);
+        cv.text(&shown, tx, f.cy() + 4.5, 13.0, Weight::Regular, WHITE, 0.95 * a);
+        caret_x += cv.text_width(&shown, 13.0, Weight::Regular) + 1.5;
+    }
+    if (sc.now * 2.0).fract() < 0.5 {
+        cv.fill_rrect(Rect::new(caret_x, f.cy() - 7.5, 1.3, 15.0), 0.6, white(0.85 * a));
+    }
+    cv.text_centered("Esc", f.right() - 20.0, f.cy() + 3.5, 9.5, Weight::Semibold, WHITE, 0.35 * a);
+
+    // Results.
+    let cx = WIN_W * 0.5;
+    if st.items().is_empty() {
+        let msg = match launcher::parse_query(st.query()) {
+            Query::Command(_) => "No matching command",
+            Query::Search(_) => "Type to search  \u{b7}  start with > for commands",
+        };
+        cv.text_centered(msg, cx, mt + launcher::HEADER_H + 17.0, 11.5, Weight::Regular, WHITE, 0.42 * a);
+        return;
+    }
+    for (vi, line) in st.visible().iter().enumerate() {
+        let r = launcher::line_rect(mt, vi);
+        match *line {
+            Line::Header(sec) => {
+                cv.text(&sec.title().to_uppercase(), r.x + 12.0, r.y + 17.0, 9.5, Weight::Semibold, WHITE, 0.38 * a);
+            }
+            Line::Item(i) => {
+                let it = &st.items()[i];
+                let selected = i == st.selected_index();
+                if selected {
+                    cv.fill_rrect(r, 9.0, rgba(sc.accent, 0.26 * a));
+                }
+                draw_launcher_badge(cv, it.section, &it.title, Rect::new(r.x + 10.0, r.cy() - 9.0, 18.0, 18.0), sc.accent, a);
+                let tx = r.x + 38.0;
+                let verb = if selected { it.verb() } else { "" };
+                let verb_w = if verb.is_empty() { 0.0 } else { cv.text_width(verb, 10.5, Weight::Semibold) + 10.0 };
+                let avail = r.right() - tx - 12.0 - verb_w;
+                let ty = r.y + 16.5;
+                let title = cv.fit(&it.title, 12.5, Weight::Regular, avail);
+                let tw = cv.text_width(&title, 12.5, Weight::Regular);
+                cv.text(&title, tx, ty, 12.5, Weight::Regular, WHITE, 0.92 * a);
+                if !it.detail.is_empty() && avail - tw > 40.0 {
+                    let detail = cv.fit(&it.detail, 11.0, Weight::Regular, avail - tw - 10.0);
+                    cv.text(&detail, tx + tw + 10.0, ty, 11.0, Weight::Regular, WHITE, 0.40 * a);
+                }
+                if !verb.is_empty() {
+                    let w = cv.text_width(verb, 10.5, Weight::Semibold);
+                    cv.text(verb, r.right() - 10.0 - w, r.y + 16.0, 10.5, Weight::Semibold, WHITE, 0.6 * a);
+                }
+            }
+        }
+    }
+
+    // Scroll indicator when there are more lines than fit.
+    let total = st.total_lines();
+    if total > launcher::MAX_LINES {
+        let top = mt + launcher::HEADER_H;
+        let h = launcher::MAX_LINES as f32 * launcher::LINE_H;
+        let th = (h * launcher::MAX_LINES as f32 / total as f32).max(16.0);
+        let max_scroll = (total - launcher::MAX_LINES) as f32;
+        let ty = top + (h - th) * (st.scroll() as f32 / max_scroll).clamp(0.0, 1.0);
+        let x = (WIN_W + launcher::PANEL_W) * 0.5 - 8.0;
+        cv.fill_rrect(Rect::new(x, ty, 3.0, th), 1.5, white(0.22 * a));
+    }
+}
+
+/// The small icon in front of a result row, one look per section.
+fn draw_launcher_badge(cv: &mut Canvas, sec: Section, title: &str, b: Rect, accent: (u8, u8, u8), a: f32) {
+    match sec {
+        Section::Apps => {
+            cv.fill_rrect(b, 5.0, rgba(accent, 0.34 * a));
+            let letter: String = title.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+            cv.text_centered(&letter, b.cx(), b.cy() + 4.0, 11.0, Weight::Semibold, WHITE, 0.95 * a);
+        }
+        Section::Files => {
+            let page = Rect::new(b.x + 3.0, b.y + 1.0, 12.0, 16.0);
+            cv.fill_rrect(page, 2.5, white(0.24 * a));
+            for k in 0..3 {
+                cv.fill_rrect(Rect::new(page.x + 2.5, page.y + 6.0 + k as f32 * 3.0, 7.0, 1.2), 0.6, white(0.55 * a));
+            }
+        }
+        Section::Web => {
+            cv.fill_circle(b.cx(), b.cy(), 8.5, white(0.14 * a));
+            cv.text_centered("G", b.cx(), b.cy() + 4.0, 11.0, Weight::Semibold, WHITE, 0.9 * a);
+        }
+        Section::Clipboard => {
+            cv.fill_rrect(Rect::new(b.x + 3.0, b.y + 2.5, 12.0, 14.5), 2.5, white(0.24 * a));
+            cv.fill_rrect(Rect::new(b.x + 6.0, b.y + 0.5, 6.0, 4.0), 1.5, rgba(accent, 0.9 * a));
+        }
+        Section::Commands => {
+            cv.fill_rrect(b, 5.0, white(0.16 * a));
+            cv.text_centered(">", b.cx(), b.cy() + 4.0, 12.0, Weight::Semibold, accent, 0.95 * a);
+        }
+    }
+}
+
 
 // ------------------------------------------------------------------ compact
 fn draw_compact(cv: &mut Canvas, sc: &Scene, a: f32) {

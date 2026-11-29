@@ -8,7 +8,7 @@
 
 use crate::ffi::{
     wide, CloseClipboard, DragQueryFileW, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
-    OpenClipboard, PostMessageW, RegisterClipboardFormatW, CF_HDROP, HANDLE,
+    EmptyClipboard, OpenClipboard, PostMessageW, RegisterClipboardFormatW, CF_HDROP, HANDLE,
 };
 use crate::gfx::resample_box;
 use crate::history::ImageData;
@@ -47,6 +47,8 @@ pub enum ClipCmd {
     Write(String),
     /// Put this image back on the clipboard.
     WriteImage(Arc<ImageData>),
+    /// Empty the clipboard (the launcher's `> klembord wissen`).
+    Clear,
 }
 
 pub enum ClipItem {
@@ -122,6 +124,17 @@ pub fn spawn(hwnd: HANDLE, flags: Arc<ClipFlags>) -> (Sender<ClipCmd>, Receiver<
         let mut own_seq = 0u32;
 
         let write = |clipboard: &mut Option<arboard::Clipboard>, cmd: ClipCmd, own_seq: &mut u32| {
+            if matches!(cmd, ClipCmd::Clear) {
+                unsafe {
+                    if OpenClipboard(0) != 0 {
+                        EmptyClipboard();
+                        CloseClipboard();
+                    }
+                    // Our own change: do not read the now-empty clipboard back as new content.
+                    *own_seq = GetClipboardSequenceNumber();
+                }
+                return;
+            }
             if clipboard.is_none() {
                 *clipboard = arboard::Clipboard::new().ok();
             }
@@ -134,7 +147,7 @@ pub fn spawn(hwnd: HANDLE, flags: Arc<ClipFlags>) -> (Sender<ClipCmd>, Receiver<
                         .is_ok(),
                     _ => false,
                 },
-                ClipCmd::Read => false,
+                ClipCmd::Read | ClipCmd::Clear => false,
             };
             if ok {
                 *own_seq = unsafe { GetClipboardSequenceNumber() };

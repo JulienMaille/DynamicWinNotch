@@ -10,9 +10,13 @@
 
 use crate::clip::{self, ClipCmd, ClipFlags, ClipItem};
 use crate::config::{self, gb, sev, Config, Dnd, ExpandOn, FullscreenMode, ShelfExpire, ShelfMode};
-use crate::ffi::{PostQuitMessage, VK_BACK, VK_CAPITAL, VK_ESCAPE, VK_RETURN, WM_LBUTTONUP, WM_RBUTTONUP};
+use crate::ffi::{
+    PostQuitMessage, HANDLE, VK_BACK, VK_CAPITAL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_TAB, VK_UP,
+    WM_LBUTTONUP, WM_RBUTTONUP,
+};
 use crate::gfx::{pixmap_from_rgba, Canvas};
 use crate::history::{Entry, History, Kind};
+use crate::launcher::{self, Launcher};
 use crate::layout::{
     self, Geo, Hit, Rect, Tab, CLIP_VISIBLE_ROWS, COLLAPSED, EXPANDED, PEEK, TAB_COUNT, TIMER_PRESETS, VISIBLE_ROWS,
 };
@@ -26,7 +30,7 @@ use crate::sound::{self, Sound, Sounds};
 use crate::spring::Spring;
 use crate::sys::{self, Sampler};
 use crate::timer::{add_reminder, next_reminder_wake, take_due, Stopwatch, Timer, REMIND_PRESETS};
-use crate::ui::{self, PeekInfo, PeekKind, PowerIcon, Scene, TimerMode, TimerView};
+use crate::ui::{self, LauncherScene, PeekInfo, PeekKind, PowerIcon, Scene, TimerMode, TimerView};
 use crate::util::{clamp01, fmt_bytes, single_line};
 use crate::win::{self, Btn, Ev, Tray, Win};
 use crate::{fps, ping};
@@ -58,6 +62,25 @@ const SAMPLE_EVERY: Duration = Duration::from_secs(1);
 const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(4);
 /// Bigger files are only linked on the shelf, even in "copies" mode (copying would stall the island).
 const SHELF_COPY_MAX: u64 = 512 * 1024 * 1024;
+/// Launcher: wait this long after the last keystroke before asking the file index.
+const FILE_DEBOUNCE: Duration = Duration::from_millis(140);
+/// Launcher: rescan the Start Menu on open when the last scan is older than this.
+const APPS_STALE: Duration = Duration::from_secs(60);
+/// Launcher: if the window has not got the keyboard by then, close instead of lingering unusable.
+const FOCUS_CHECK: Duration = Duration::from_millis(300);
+/// Paste: earliest Ctrl+V after the focus went back, poll step, and when to give up.
+const PASTE_MIN: Duration = Duration::from_millis(40);
+const PASTE_POLL: Duration = Duration::from_millis(15);
+const PASTE_GIVE_UP: Duration = Duration::from_millis(800);
+
+/// A launcher "paste" that waits for the clipboard worker to finish writing, then types Ctrl+V.
+#[derive(Clone, Copy)]
+struct PasteJob {
+    /// Clipboard change counter before the write; a different value means the write landed.
+    seq0: u32,
+    started: Instant,
+    next: Instant,
+}
 
 pub struct App {
     cfg: Config,
@@ -129,6 +152,28 @@ pub struct App {
     search: String,
     search_active: bool,
 
+    // ---- launcher (`launcher.rs`; Win32 parts in `win.rs`)
+    launcher: Launcher,
+    lau_open: bool,
+    /// 0..1 blend of the launcher's content over the island's.
+    lau_s: Spring,
+    /// The overlay window is at its tall launcher size (until everything has settled again).
+    lau_tall: bool,
+    /// The window that had the keyboard before the launcher opened (0 = none).
+    lau_prev: HANDLE,
+    lau_apps: Vec<launcher::AppEntry>,
+    lau_scanned: Option<Instant>,
+    lau_files: Vec<String>,
+    lau_shared: Arc<Mutex<launcher::Shared>>,
+    /// The index worker; exists only while the launcher is open.
+    lau_tx: Option<Sender<win::IndexReq>>,
+    /// Number of the newest file query; answers for older ones are ignored.
+    lau_gen: u64,
+    lau_query_due: Option<Instant>,
+    lau_cursor: (f32, f32),
+    lau_focus_check: Option<Instant>,
+    paste: Option<PasteJob>,
+
     notify_tx: Sender<notify::Msg>,
     notify_shared: Arc<Mutex<notify::Shared>>,
     notify_seen_gen: u64,
@@ -181,6 +226,7 @@ impl App {
         win.listen_clipboard();
         win.register_drop_target();
         win.register_hotkey(cfg.hotkey);
+        let launcher_hotkey_ok = win.register_launcher_hotkey(cfg.launcher_hotkey);
         win.watch_lock_keys(cfg.lock_peek);
         devices::spawn_volume(win.hwnd);
         let privacy = devices::spawn_privacy(win.hwnd);
@@ -199,7 +245,7 @@ impl App {
         clip.set_budget(cfg.image_budget_mb as usize * 1024 * 1024);
         let sounds = Sounds::new(&cfg);
         let shelf = load_shelf(&cfg);
-        let app = App {
+        let mut app = App {
             geo: layout::geo(cfg.style),
             clip,
             cfg,
@@ -254,6 +300,21 @@ impl App {
             last_sample: now,
             search: String::new(),
             search_active: false,
+            launcher: Launcher::new(),
+            lau_open: false,
+            lau_s: Spring::new(0.0, 300.0, 1.0),
+            lau_tall: false,
+            lau_prev: 0,
+            lau_apps: Vec::new(),
+            lau_scanned: None,
+            lau_files: Vec::new(),
+            lau_shared: Arc::new(Mutex::new(launcher::Shared::default())),
+            lau_tx: None,
+            lau_gen: 0,
+            lau_query_due: None,
+            lau_cursor: (-1000.0, -1000.0),
+            lau_focus_check: None,
+            paste: None,
             notify_tx,
             notify_hint_shown: false,
             notify_shared,
@@ -276,6 +337,9 @@ impl App {
             marquee: false,
             fs_hidden: false,
         };
+        if !launcher_hotkey_ok {
+            app.launcher_hotkey_taken(now);
+        }
         Some(app)
     }
 
@@ -311,8 +375,11 @@ impl App {
         if moving {
             self.dirty = true;
         }
+        if self.lau_tall && !self.lau_open && !self.any_moving() {
+            self.finish_launcher_close();
+        }
         self.update_periodic(now);
-        let hover_mode = !self.expanded && self.cfg.expand_on == ExpandOn::Hover;
+        let hover_mode = !self.expanded && !self.lau_tall && self.cfg.expand_on == ExpandOn::Hover;
         // A file drag can only reach the island if the window is hit-testable: while the button
         // is held with the pointer on the collapsed island, stop being click-through.
         let drag_armed = self.cfg.shelf_peek && !self.game_bar && win::lmb_down() && self.hot_rect().contains(self.cursor.0, self.cursor.1);
@@ -361,6 +428,7 @@ impl App {
             && self.sscroll_s.at_rest()
             && self.shelf_s.at_rest()
             && self.press_s.at_rest()
+            && self.lau_s.at_rest()
             && self.gauge.iter().all(|g| g.at_rest()))
     }
 
@@ -380,6 +448,7 @@ impl App {
             &mut self.sscroll_s,
             &mut self.shelf_s,
             &mut self.press_s,
+            &mut self.lau_s,
         ] {
             if !s.at_rest() {
                 s.step(dt);
@@ -396,8 +465,10 @@ impl App {
     }
 
     fn apply_targets(&mut self) {
-        let want_peek = !self.expanded && self.peek.is_some();
-        let (w, h) = if self.expanded {
+        let want_peek = !self.expanded && !self.lau_open && self.peek.is_some();
+        let (w, h) = if self.lau_open {
+            (launcher::PANEL_W, self.launcher.height())
+        } else if self.expanded {
             EXPANDED
         } else if want_peek {
             PEEK
@@ -407,6 +478,7 @@ impl App {
         self.sw.set_target(w);
         self.sh.set_target(h);
         self.peek_s.set_target(if want_peek { 1.0 } else { 0.0 });
+        self.lau_s.set_target(if self.lau_open { 1.0 } else { 0.0 });
         self.tab_s.set_target(self.tab.index() as f32);
         let max_scroll = self.filtered_clip().len().saturating_sub(CLIP_VISIBLE_ROWS) as f32;
         self.scroll_target = self.scroll_target.clamp(0.0, max_scroll);
@@ -428,6 +500,15 @@ impl App {
     }
 
     fn update_hover(&mut self, now: Instant) {
+        if self.lau_open {
+            // The launcher owns the pointer: no island hover / collapse logic; a moving pointer
+            // selects the row under it.
+            self.hover_since = None;
+            self.leave_since = None;
+            self.hover = Hit::None;
+            self.update_launcher_hover();
+            return;
+        }
         if !self.win.is_visible() || self.game_bar {
             // Click-through and mouse-blind by design while the game bar is up.
             self.hover_since = None;
@@ -487,7 +568,7 @@ impl App {
     }
 
     fn expand(&mut self) {
-        if self.expanded {
+        if self.expanded || self.lau_open {
             return;
         }
         self.expanded = true;
@@ -547,7 +628,7 @@ impl App {
     }
 
     fn start_peek(&mut self, info: PeekInfo, for_ms: u64, now: Instant) {
-        if self.expanded {
+        if self.expanded || self.lau_open {
             return;
         }
         let quiet = matches!(
@@ -714,6 +795,7 @@ impl App {
             self.sample_now();
         }
         self.update_timer(now);
+        self.update_launcher_timers(now);
         if let Some(t0) = self.saved_at {
             if now.saturating_duration_since(t0).as_secs_f32() > SAVED_HOLD + SAVED_FADE {
                 self.saved_at = None;
@@ -756,8 +838,9 @@ impl App {
 
     fn on_timer_done(&mut self, now: Instant) {
         self.sounds.alarm(now);
-        let minutes = self.timer.total_ms() / 60_000;
-        let info = PeekInfo::new(PeekKind::Timer, "Timer finished".to_string(), format!("{minutes} min"));
+        let secs = self.timer.total_ms() / 1000;
+        let len = if secs % 60 == 0 { format!("{} min", secs / 60) } else { launcher::fmt_duration(secs) };
+        let info = PeekInfo::new(PeekKind::Timer, "Timer finished".to_string(), len);
         self.start_peek(info, TIMER_PEEK_MS, now);
         self.dirty = true;
     }
@@ -795,7 +878,8 @@ impl App {
             finished,
             secs,
             frac,
-            total_min: (self.timer.total_ms() / 60_000) as u32,
+            // A launcher timer in seconds (`timer 90s`) highlights no minute preset.
+            total_min: if self.timer.total_ms() % 60_000 == 0 { (self.timer.total_ms() / 60_000) as u32 } else { 0 },
             reminders,
         }
     }
@@ -842,6 +926,9 @@ impl App {
             self.shelf_prune();
         }
         let fullscreen = self.cfg.hide_fullscreen && win::fullscreen_app_active();
+        if fullscreen && self.lau_open {
+            self.close_launcher(false);
+        }
         match self.cfg.fullscreen_mode {
             FullscreenMode::GameBar => {
                 if fullscreen != self.game_bar {
@@ -879,6 +966,9 @@ impl App {
     fn periodic_interval(&self) -> Option<Duration> {
         if !self.win.is_visible() {
             return None;
+        }
+        if self.lau_open {
+            return Some(Duration::from_millis(250)); // the caret in the search field blinks
         }
         let m = &self.media.info;
         let playing = m.has_session && m.playing;
@@ -956,6 +1046,15 @@ impl App {
         if let Some(t0) = self.saved_at {
             consider(t0 + Duration::from_secs_f32(SAVED_HOLD + SAVED_FADE + 0.02));
         }
+        if let Some(t) = self.lau_query_due {
+            consider(t);
+        }
+        if let Some(t) = self.lau_focus_check {
+            consider(t);
+        }
+        if let Some(job) = self.paste {
+            consider(job.next);
+        }
         consider(self.last_housekeeping + HOUSEKEEPING_EVERY);
         best.map(|t| t.saturating_duration_since(now))
     }
@@ -981,7 +1080,19 @@ impl App {
                         self.tray_menu();
                     }
                 }
-                Ev::Hotkey => self.toggle_pin(),
+                Ev::Hotkey => {
+                    if !self.lau_open {
+                        self.toggle_pin();
+                    }
+                }
+                Ev::LauncherHotkey => {
+                    if self.lau_open {
+                        self.close_launcher(true);
+                    } else {
+                        self.open_launcher(now);
+                    }
+                }
+                Ev::LauncherData => self.on_launcher_data(),
                 Ev::DisplayChange => {
                     if self.win.reposition() {
                         self.cv.resize(self.win.size_px.0 as u32, self.win.size_px.1 as u32, self.win.scale);
@@ -990,9 +1101,18 @@ impl App {
                 }
                 Ev::TaskbarCreated => self.tray.re_add(),
                 Ev::Power => self.on_power(now),
+                Ev::Char(c) if self.lau_open => self.on_launcher_char(c, now),
+                Ev::Key(vk) if self.lau_open => self.on_launcher_key(vk, now),
                 Ev::Char(c) => self.on_search_char(c),
                 Ev::Key(vk) => self.on_search_key(vk),
-                Ev::LostFocus => self.search_active = false,
+                Ev::LostFocus => {
+                    self.search_active = false;
+                    // Clicking another window (or Alt+Tab) closes the launcher; a stray focus
+                    // message while this window still owns the keyboard does not.
+                    if self.lau_open && !self.win.is_foreground() {
+                        self.close_launcher(false);
+                    }
+                }
                 Ev::Notify => self.on_notify(now),
                 Ev::Volume(pct, muted) => self.on_volume(pct, muted, now),
                 Ev::Brightness(pct) => self.on_brightness(pct, now),
@@ -1142,6 +1262,10 @@ impl App {
 
     fn on_down(&mut self, btn: Btn, x: f32, y: f32, now: Instant) {
         self.sounds.stop(); // any click on the island silences a ringing alarm
+        if self.lau_open {
+            self.on_launcher_down(btn, x, y, now);
+            return;
+        }
         if !self.expanded && btn == Btn::Left && self.hot_rect().contains(x, y) {
             if let Some(aumid) = self.peek_link().map(str::to_string) {
                 win::open_app(&aumid);
@@ -1274,6 +1398,13 @@ impl App {
     }
 
     fn on_wheel(&mut self, delta: i32) {
+        if self.lau_open {
+            if delta != 0 {
+                self.launcher.scroll_by(-(delta.signum() as isize) * 2);
+                self.dirty = true;
+            }
+            return;
+        }
         if !self.expanded || delta == 0 {
             return;
         }
@@ -1304,7 +1435,7 @@ impl App {
 
     /// Swipe / horizontal scroll: moves the shelf strip left or right (vertical wheel also works).
     fn on_hwheel(&mut self, delta: i32) {
-        if !self.expanded || delta == 0 || self.tab != Tab::Shelf {
+        if !self.expanded || self.lau_open || delta == 0 || self.tab != Tab::Shelf {
             return;
         }
         let (x, y) = self.cursor;
@@ -1370,6 +1501,9 @@ impl App {
                 }
                 self.dirty = true;
             }
+        }
+        if self.lau_open {
+            self.refresh_launcher(true); // history indices moved
         }
     }
 
@@ -1509,8 +1643,13 @@ impl App {
 
     fn tray_menu(&mut self) {
         let autostart = win::autostart_enabled();
+        let launcher_label = match self.cfg.launcher_hotkey {
+            Some(h) => format!("Launcher  ({})", h.render()),
+            None => "Launcher".to_string(),
+        };
         let items = [
             (1usize, "Pin open  (Ctrl+Alt+N)", self.pinned),
+            (8, launcher_label.as_str(), false),
             (6, "Open settings", false),
             (2, "Start with Windows", autostart),
             (0, "", false),
@@ -1538,6 +1677,7 @@ impl App {
                 }
             }
             5 => unsafe { PostQuitMessage(0) },
+            8 => self.open_launcher(Instant::now()),
             6 => {
                 self.set_tab(Tab::Settings);
                 if !self.pinned {
@@ -1553,6 +1693,317 @@ impl App {
         self.apply_config(&old);
         self.sounds.rebuild(&self.cfg); // also picks up .wav files added or removed meanwhile
         self.win.register_hotkey(self.cfg.hotkey);
+        if !self.win.register_launcher_hotkey(self.cfg.launcher_hotkey) {
+            self.launcher_hotkey_taken(Instant::now());
+        }
+        if self.cfg.launcher_hotkey.is_none() {
+            self.close_launcher(true);
+        }
+    }
+
+    // ------------------------------------------------------------- launcher
+    fn launcher_hotkey_taken(&mut self, now: Instant) {
+        let name = self.cfg.launcher_hotkey.map_or_else(String::new, |h| h.render());
+        let info = PeekInfo::new(
+            PeekKind::Notification,
+            "Launcher hotkey unavailable".to_string(),
+            format!("{name} is taken \u{b7} see config.ini"),
+        );
+        self.start_peek(info, PEEK_MS * 2, now);
+    }
+
+    /// Spring the pill out into the search panel and give it the keyboard.
+    fn open_launcher(&mut self, now: Instant) {
+        if self.lau_open || !self.win.is_visible() || self.game_bar || self.cfg.launcher_hotkey.is_none() {
+            return;
+        }
+        self.sounds.stop();
+        self.sounds.ui(Sound::Open, now);
+        self.search_active = false;
+        self.peek = None;
+        self.hover_since = None;
+        self.leave_since = None;
+        self.hover = Hit::None;
+        self.launcher.reset();
+        self.lau_files.clear();
+        self.lau_query_due = None;
+        self.lau_gen += 1;
+        self.lau_cursor = self.cursor;
+        // The window is only as tall as the island needs; the panel needs more room.
+        if self.win.set_logical_height(launcher::WIN_H_OPEN) {
+            self.cv.resize(self.win.size_px.0 as u32, self.win.size_px.1 as u32, self.win.scale);
+        }
+        self.lau_tall = true;
+        self.lau_open = true;
+        // Apps come from a Start Menu scan on the index worker (only when the list is stale).
+        let tx = win::spawn_index_worker(self.win.hwnd, self.lau_shared.clone());
+        if self.lau_scanned.map_or(true, |t| now.saturating_duration_since(t) > APPS_STALE) {
+            let _ = tx.send(win::IndexReq::Scan);
+            self.lau_scanned = Some(now);
+        }
+        self.lau_tx = Some(tx);
+        self.lau_prev = self.win.take_focus();
+        self.lau_focus_check = Some(now + FOCUS_CHECK);
+        self.trimmed = false;
+        self.refresh_launcher(false);
+        self.dirty = true;
+    }
+
+    /// Spring back into the pill. `restore_focus`: hand the keyboard back to the window that had
+    /// it (not wanted after the user clicked another window, which has the keyboard already).
+    fn close_launcher(&mut self, restore_focus: bool) {
+        if !self.lau_open {
+            return;
+        }
+        self.lau_open = false;
+        self.lau_tx = None; // ends the index worker: nothing runs while the launcher is closed
+        self.lau_query_due = None;
+        self.lau_focus_check = None;
+        self.lau_files = Vec::new();
+        self.sounds.ui(Sound::Close, Instant::now());
+        if restore_focus {
+            win::restore_focus(self.lau_prev);
+        }
+        self.lau_prev = 0;
+        self.trimmed = false;
+        self.dirty = true;
+    }
+
+    /// The panel has folded back into the pill: shrink the window again and drop the results.
+    fn finish_launcher_close(&mut self) {
+        self.lau_tall = false;
+        self.launcher.reset();
+        if self.win.set_logical_height(layout::WIN_H) {
+            self.cv.resize(self.win.size_px.0 as u32, self.win.size_px.1 as u32, self.win.scale);
+        }
+        self.trimmed = false;
+        self.dirty = true;
+    }
+
+    /// Rebuild the rows from the query and what the index has delivered so far. `keep`: the query
+    /// did not change (late results), so a selection the user made stays.
+    fn refresh_launcher(&mut self, keep: bool) {
+        let q = self.launcher.query().to_string();
+        let clips: Vec<(usize, String)> = match launcher::parse_query(&q) {
+            launcher::Query::Search(t) => self
+                .clip
+                .filter(t)
+                .into_iter()
+                .take(launcher::MAX_CLIPS)
+                .filter_map(|i| self.clip.get(i).map(|e| (i, single_line(&e.preview, 90))))
+                .collect(),
+            launcher::Query::Command(_) => Vec::new(),
+        };
+        let items = launcher::build_items(&q, &launcher::Sources { apps: &self.lau_apps, files: &self.lau_files, clips: &clips });
+        self.launcher.set_items(items, keep);
+        self.dirty = true;
+    }
+
+    fn on_launcher_query_changed(&mut self, now: Instant) {
+        self.lau_gen += 1; // answers for the older text are stale
+        let wants_files = match launcher::parse_query(self.launcher.query()) {
+            launcher::Query::Search(t) => launcher::files_sql(t, 1).is_some(),
+            launcher::Query::Command(_) => false,
+        };
+        if wants_files {
+            self.lau_query_due = Some(now + FILE_DEBOUNCE);
+        } else {
+            self.lau_query_due = None;
+            self.lau_files.clear();
+        }
+        self.refresh_launcher(false);
+    }
+
+    fn on_launcher_char(&mut self, c: char, now: Instant) {
+        if self.launcher.push_char(c) {
+            self.on_launcher_query_changed(now);
+        }
+    }
+
+    fn on_launcher_key(&mut self, vk: usize, now: Instant) {
+        match vk {
+            VK_ESCAPE => self.close_launcher(true),
+            VK_RETURN => self.run_selected(now),
+            VK_BACK => {
+                if self.launcher.backspace() {
+                    self.on_launcher_query_changed(now);
+                }
+            }
+            VK_DOWN | VK_TAB => self.launcher.move_selection(1),
+            VK_UP => self.launcher.move_selection(-1),
+            VK_NEXT => self.launcher.page_selection(1),
+            VK_PRIOR => self.launcher.page_selection(-1),
+            VK_HOME => self.launcher.select_edge(false),
+            VK_END => self.launcher.select_edge(true),
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    fn on_launcher_down(&mut self, btn: Btn, x: f32, y: f32, now: Instant) {
+        if btn != Btn::Left {
+            return;
+        }
+        let mt = layout::margin_top(self.cfg.style);
+        if let Some(i) = self.launcher.item_at(mt, x, y) {
+            self.launcher.select(i);
+            if let Some(item) = self.launcher.items().get(i).cloned() {
+                self.run_action(item.action, now);
+            }
+            return;
+        }
+        // A click that lands in the window but beside the panel closes it.
+        let panel = layout::pill_rect(self.cfg.style, launcher::PANEL_W, self.launcher.height());
+        if !panel.contains(x, y) {
+            self.close_launcher(true);
+        }
+    }
+
+    /// A moving pointer selects the row under it; a still one leaves the keyboard selection alone.
+    fn update_launcher_hover(&mut self) {
+        let (cx, cy) = self.cursor;
+        if (cx, cy) == self.lau_cursor {
+            return;
+        }
+        self.lau_cursor = (cx, cy);
+        let mt = layout::margin_top(self.cfg.style);
+        if let Some(i) = self.launcher.item_at(mt, cx, cy) {
+            if i != self.launcher.selected_index() {
+                self.launcher.select(i);
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn run_selected(&mut self, now: Instant) {
+        if let Some(item) = self.launcher.selected().cloned() {
+            self.run_action(item.action, now);
+        }
+    }
+
+    fn run_action(&mut self, action: launcher::Action, now: Instant) {
+        use launcher::Action as A;
+        match action {
+            A::Nothing => {}
+            // The keyboard goes back first: the launched window then takes it from there.
+            A::Launch(path) | A::Open(path) => {
+                self.close_launcher(true);
+                win::open_in_editor(Path::new(&path));
+            }
+            A::Web(url) => {
+                self.close_launcher(true);
+                win::open_url(&url);
+            }
+            A::Paste(i) => {
+                self.close_launcher(true);
+                self.paste_row(i, now);
+            }
+            A::Run(cmd) => {
+                self.close_launcher(true);
+                self.run_command(cmd, now);
+            }
+        }
+    }
+
+    /// Put history row `i` on the clipboard and type Ctrl+V into the window that had the keyboard.
+    /// The write happens on the clipboard worker, so Ctrl+V waits until the clipboard changed.
+    fn paste_row(&mut self, i: usize, now: Instant) {
+        let Some(e) = self.clip.get(i) else { return };
+        let cmd = match &e.image {
+            Some(img) => ClipCmd::WriteImage(img.clone()),
+            None => ClipCmd::Write(e.text.clone()),
+        };
+        let seq0 = win::clipboard_seq();
+        let _ = self.clip_tx.send(cmd);
+        self.clip.bump(i);
+        self.paste = Some(PasteJob { seq0, started: now, next: now + PASTE_MIN });
+    }
+
+    fn run_command(&mut self, cmd: launcher::Command, now: Instant) {
+        use launcher::Command as C;
+        match cmd {
+            C::Timer(secs) => {
+                self.timer_mode = TimerMode::Countdown;
+                let t = self.clock_ms(now);
+                self.timer.start_secs(secs, t);
+                self.last_timer_secs = u64::MAX;
+                let info = PeekInfo::new(PeekKind::Timer, "Timer started".to_string(), launcher::fmt_duration(secs));
+                self.start_peek(info, PEEK_MS, now);
+            }
+            C::Settings => {
+                self.set_tab(Tab::Settings);
+                if !self.pinned {
+                    self.toggle_pin();
+                } else {
+                    self.expand();
+                }
+            }
+            C::ClearClipboard => {
+                self.clip.clear_unpinned();
+                self.scroll_target = 0.0;
+                let _ = self.clip_tx.send(ClipCmd::Clear);
+                let info = PeekInfo::new(PeekKind::Clip, "Clipboard cleared".to_string(), "history and clipboard".to_string());
+                self.start_peek(info, PEEK_MS, now);
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// The worker posted new data: a Start Menu scan and / or file hits.
+    fn on_launcher_data(&mut self) {
+        let (apps, files) = {
+            let mut sh = self.lau_shared.lock().unwrap_or_else(|e| e.into_inner());
+            (sh.apps.take(), sh.files.take())
+        };
+        let mut changed = false;
+        if let Some(a) = apps {
+            self.lau_apps = a;
+            changed = true;
+        }
+        if let Some((gen, hits)) = files {
+            if self.lau_open && gen == self.lau_gen {
+                self.lau_files = hits;
+                changed = true;
+            }
+        }
+        if changed && self.lau_open {
+            self.refresh_launcher(true);
+        }
+    }
+
+    /// Debounced file query, focus check and the pending paste.
+    fn update_launcher_timers(&mut self, now: Instant) {
+        if let Some(t) = self.lau_query_due {
+            if now >= t {
+                self.lau_query_due = None;
+                if let (Some(tx), launcher::Query::Search(text)) = (&self.lau_tx, launcher::parse_query(self.launcher.query())) {
+                    let _ = tx.send(win::IndexReq::Files(self.lau_gen, text.to_string()));
+                }
+            }
+        }
+        if let Some(t) = self.lau_focus_check {
+            if now >= t {
+                self.lau_focus_check = None;
+                // The keyboard never arrived (another app holds the foreground lock): do not
+                // leave a panel that cannot be typed into on screen.
+                if self.lau_open && !self.win.is_foreground() {
+                    self.close_launcher(false);
+                }
+            }
+        }
+        if let Some(job) = self.paste {
+            if now >= job.next {
+                let waited = now.saturating_duration_since(job.started);
+                if win::clipboard_seq() != job.seq0 && !self.win.is_foreground() {
+                    win::send_ctrl_v();
+                    self.paste = None;
+                } else if waited > PASTE_GIVE_UP {
+                    self.paste = None; // the write never landed: pasting would paste the old clipboard
+                } else {
+                    self.paste = Some(PasteJob { next: now + PASTE_POLL, ..job });
+                }
+            }
+        }
     }
 
     // --------------------------------------------------------------- render
@@ -1561,7 +2012,11 @@ impl App {
         let w = (self.sw.pos * (1.0 - 0.012 * press)).max(40.0);
         let h = (self.sh.pos * (1.0 - 0.020 * press)).max(20.0);
         let pill = layout::pill_rect(self.cfg.style, w, h);
-        let t_open = clamp01((self.sh.pos - COLLAPSED.1) / (EXPANDED.1 - COLLAPSED.1));
+        let mut t_open = clamp01((self.sh.pos - COLLAPSED.1) / (EXPANDED.1 - COLLAPSED.1));
+        let lau_mix = clamp01(self.lau_s.pos);
+        if self.lau_tall {
+            t_open = t_open.max(lau_mix); // the notch ears and the shadow follow the launcher too
+        }
         let flash = self
             .flash
             .map(|(i, t0)| (i, clamp01(1.0 - now.saturating_duration_since(t0).as_secs_f32() / FLASH_SECS)));
@@ -1606,6 +2061,7 @@ impl App {
             shelf_scroll: self.shelf_s.pos,
             unix_now: unix_now(),
             drag_over: self.drag_over,
+            launcher: (self.lau_tall && lau_mix > 0.001).then_some(LauncherScene { state: &self.launcher, mix: lau_mix }),
         };
         self.marquee = ui::draw(&mut self.cv, &scene);
         self.win.present(self.cv.pm.data());

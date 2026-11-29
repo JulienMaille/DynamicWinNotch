@@ -14,6 +14,7 @@ mod ffi;
 mod fps;
 mod gfx;
 mod history;
+mod launcher;
 mod layout;
 mod media;
 mod notify;
