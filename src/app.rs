@@ -221,7 +221,8 @@ fn same_hit(a: Hit, b: Hit) -> bool {
 impl App {
     pub fn new(cfg: Config) -> Option<App> {
         let win = Win::create()?;
-        let cv = Canvas::new(win.size_px.0 as u32, win.size_px.1 as u32, win.scale);
+        let mut cv = Canvas::new(win.size_px.0 as u32, win.size_px.1 as u32, win.scale);
+        cv.text_scale = win.text_scale;
         let tray = Tray::add(win.hwnd);
         win.listen_clipboard();
         win.register_drop_target();
@@ -1097,6 +1098,7 @@ impl App {
                     if self.win.reposition() {
                         self.cv.resize(self.win.size_px.0 as u32, self.win.size_px.1 as u32, self.win.scale);
                     }
+                    self.cv.text_scale = self.win.text_scale;
                     self.dirty = true;
                 }
                 Ev::TaskbarCreated => self.tray.re_add(),

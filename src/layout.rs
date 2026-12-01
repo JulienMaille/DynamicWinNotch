@@ -186,9 +186,12 @@ pub fn settings_ctl_right(content: Rect) -> f32 {
 
 pub fn geo(style: Style) -> Geo {
     let p = pill_rect(style, EXPANDED.0, EXPANDED.1);
-    let (tab_w, gap) = (50.0, 2.0);
-    let x0 = p.x + 80.0;
     let ty = p.y + 10.0;
+    let clear = Rect::new(p.x + 18.0, ty, 56.0, 24.0);
+    let pin = Rect::new(p.right() - 18.0 - 24.0, ty, 24.0, 24.0);
+    let (tab_w, gap) = (50.0, 2.0);
+    let strip_w = TAB_COUNT as f32 * tab_w + (TAB_COUNT - 1) as f32 * gap;
+    let x0 = (clear.right() + pin.x - strip_w) * 0.5;
     let mut tabs = [Rect::default(); TAB_COUNT];
     for (i, t) in tabs.iter_mut().enumerate() {
         *t = Rect::new(x0 + i as f32 * (tab_w + gap), ty, tab_w, 24.0);
@@ -211,8 +214,8 @@ pub fn geo(style: Style) -> Geo {
     Geo {
         pill: p,
         tabs,
-        pin: Rect::new(p.right() - 18.0 - 24.0, ty, 24.0, 24.0),
-        clear: Rect::new(p.x + 18.0, ty, 56.0, 24.0),
+        pin,
+        clear,
         content,
         search,
         art,

@@ -1005,6 +1005,7 @@ pub struct Win {
     surf: Option<Surface>,
     /// Physical pixels per logical pixel.
     pub scale: f32,
+    pub text_scale: f32,
     /// Screen position of the window's top-left corner, physical pixels.
     pub origin: (i32, i32),
     pub size_px: (i32, i32),
@@ -1065,7 +1066,7 @@ impl Win {
             // Panel brightness changes arrive as WM_POWERBROADCAST (no-op on desktop monitors).
             RegisterPowerSettingNotification(hwnd, &GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS, DEVICE_NOTIFY_WINDOW_HANDLE);
 
-            let mut w = Win { hwnd, surf: None, scale: 1.0, origin: (0, 0), size_px: (0, 0), through: true, visible: true, logical_h: WIN_H };
+            let mut w = Win { hwnd, surf: None, scale: 1.0, text_scale: 1.0, origin: (0, 0), size_px: (0, 0), through: true, visible: true, logical_h: WIN_H };
             w.reposition();
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             Some(w)
@@ -1083,14 +1084,20 @@ impl Win {
 
             let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            let (x, y) = if GetMonitorInfoW(mon, &mut mi) != 0 {
-                (mi.rcMonitor.left + ((mi.rcMonitor.right - mi.rcMonitor.left) - w) / 2, mi.rcMonitor.top)
+            let (x, y, text_scale) = if GetMonitorInfoW(mon, &mut mi) != 0 {
+                let screen_w = mi.rcMonitor.right - mi.rcMonitor.left;
+                let screen_h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+                // DPI already enlarges the overlay. Add up to 15% for text on larger logical displays.
+                let short_edge = screen_w.min(screen_h) as f32 / scale;
+                let text_scale = 1.0 + 0.15 * ((short_edge - 720.0) / 360.0).clamp(0.0, 1.0);
+                (mi.rcMonitor.left + (screen_w - w) / 2, mi.rcMonitor.top, text_scale)
             } else {
-                (0, 0)
+                (0, 0, 1.0)
             };
 
             let changed = self.size_px != (w, h) || self.surf.is_none();
             self.scale = scale;
+            self.text_scale = text_scale;
             self.origin = (x, y);
             self.size_px = (w, h);
             if changed {

@@ -304,6 +304,7 @@ pub struct Canvas {
     pub pm: Pixmap,
     /// DPI scale: physical pixels per logical pixel.
     pub s: f32,
+    pub text_scale: f32,
     pill_path: Option<Path>,
     pill_mask: Option<Mask>,
     tmp_mask: Option<Mask>,
@@ -316,6 +317,7 @@ impl Canvas {
         Self {
             pm: Pixmap::new(w_px.max(1), h_px.max(1)).expect("pixmap allocation"),
             s: scale,
+            text_scale: 1.0,
             pill_path: None,
             pill_mask: None,
             tmp_mask: None,
@@ -435,7 +437,7 @@ impl Canvas {
         if a == 0 || s.is_empty() {
             return;
         }
-        let px = size * self.s;
+        let px = size * self.s * self.text_scale;
         let mut pen = x * self.s;
         let by = (baseline * self.s).round() as i32;
         let mask: Option<&[u8]> = match self.sel {
@@ -457,7 +459,7 @@ impl Canvas {
     }
 
     pub fn text_width(&mut self, s: &str, size: f32, wt: Weight) -> f32 {
-        let px = size * self.s;
+        let px = size * self.s * self.text_scale;
         let mut w = 0.0;
         for ch in s.chars() {
             w += self.fonts.glyph(ch, wt, px).map_or(px * 0.5, |g| g.adv);
@@ -476,7 +478,7 @@ impl Canvas {
             return s.to_string();
         }
         let ell = self.text_width("\u{2026}", size, wt);
-        let px = size * self.s;
+        let px = size * self.s * self.text_scale;
         let mut out = String::new();
         let mut w = 0.0;
         for ch in s.chars() {
