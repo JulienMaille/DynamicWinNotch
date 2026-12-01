@@ -1,0 +1,24 @@
+name: Build PR 6 Windows executable
+
+on:
+  push:
+    branches:
+      - ci/pr-6-windows
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: cargo build --locked --release --target x86_64-pc-windows-msvc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notch-island-pr-6-windows-x64
+          path: target/x86_64-pc-windows-msvc/release/notch-island.exe
+          if-no-files-found: error
+          retention-days: 7
